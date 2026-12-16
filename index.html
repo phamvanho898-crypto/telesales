@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="./assets/style.css">
   <script src="./assets/vendor/supabase-2.118.0.js" defer></script>
   <script src="./config.js" defer></script>
-  <script type="module" src="./assets/app.js"></script>
+  <script type="module" src="./assets/app.js?v=1.1"></script>
 </head>
 <body class="bg-slate-100 text-slate-800 min-h-screen flex flex-col antialiased">
 
@@ -247,9 +247,17 @@
             <span id="renderedCountLabel" class="text-slate-500 font-normal">Đang tải danh bạ...</span>
           </div>
           
-          <div class="flex items-center gap-1 text-xs">
-            <label class="text-slate-400 text-[11px]">Sắp xếp:</label>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span id="todayCallsBadge" class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1" title="Số khách duy nhất đã có sự kiện cuộc gọi hôm nay theo giờ Việt Nam">Đang tải cuộc gọi hôm nay...</span>
+            <label for="todayFilterSelect" class="sr-only">Lọc cuộc gọi hôm nay</label>
+            <select id="todayFilterSelect" disabled class="text-xs bg-white border border-slate-300 rounded-lg px-2 py-1 text-slate-700 disabled:opacity-50">
+              <option value="all">Tất cả khách</option>
+              <option value="called">Đã gọi hôm nay</option>
+              <option value="uncalled">Chưa gọi hôm nay</option>
+            </select>
+            <label for="sortBySelect" class="text-slate-400 text-[11px]">Sắp xếp:</label>
             <select id="sortBySelect" class="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-500">
+              <option value="today_desc" selected>Đã gọi hôm nay trước</option>
               <option value="id_asc">STT Mặc định</option>
               <option value="company_asc">Tên Công Ty (A-Z)</option>
               <option value="contact_asc">Tên Người Liên Hệ (A-Z)</option>
@@ -518,6 +526,7 @@
         </div>
       </div>
 
+      <p id="historyActionStatus" class="text-xs my-2" role="status" aria-live="polite"></p>
       <div id="historyTimeline" class="space-y-3 text-xs">
         <!-- Populated by JS -->
       </div>
@@ -589,7 +598,7 @@
   </dialog>
 
   <!-- Floating Call Recording Bar (Web In-Browser Recorder) -->
-  <div id="callRecordingBar" class="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 hidden bg-slate-900/95 text-white px-5 py-3 rounded-2xl shadow-2xl border border-rose-500/50 flex items-center gap-4 backdrop-blur-md transition-all">
+  <div id="callRecordingBar" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 hidden bg-slate-900/95 text-white px-3 sm:px-5 py-3 rounded-2xl shadow-2xl border border-rose-500/50 flex flex-wrap items-center justify-center gap-2 sm:gap-4 w-[calc(100%_-_1rem)] max-w-lg backdrop-blur-md transition-all">
     <div class="flex items-center gap-2.5">
       <span class="relative flex h-3.5 w-3.5">
         <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
@@ -628,7 +637,7 @@
         title="Hủy bỏ ghi âm (không lưu file)"
       >
         <i class="fa-solid fa-xmark text-xs"></i>
-        <span>Hủy</span>
+        <span>Hủy ghi âm</span>
       </button>
     </div>
   </div>
