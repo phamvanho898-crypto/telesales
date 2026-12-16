@@ -1,0 +1,24 @@
+PASS 1. Default: called today first, latest first
+PASS 2. Daily called filter
+PASS 3. Daily uncalled filter
+PASS 4. Alternative sort remains available
+PASS 5. UI count and two green labels
+PASS 6. Select page uses sorted order
+PASS 7. 00:00 Vietnam resets readiness and prevents stale labels
+PASS 8. Confirmed call immediately reorders customer
+PASS 9. Supabase daily paging beyond 1000 unique customers
+PASS 10. Daily API error not silently converted to zero calls
+PASS 11. Staff sees delete only for own recording
+PASS 12. Decline confirm makes no destructive request
+PASS 13. UI denies staff delete of another actor
+PASS 14. Delete storage then finalize exact activity/path; historical note stays
+PASS 15. Admin sees delete for another staff member
+PASS 16. Broken signed URL still permits authorized cleanup
+PASS 17. Failed finalize stays retryable and does not claim success
+PASS 18. History does not change active recorder customer
+PASS 19. Cancel recording stops recorder and mic without uploading
+PASS 20. Block dialing a different customer while recording
+PASS 21. UI markup has controls and versioned module
+PASS 22. SQL contract: scoped policy, invoker RPCs, no delete of rows
+
+22/22 checks passed (VM and mocked Supabase; no live database).
