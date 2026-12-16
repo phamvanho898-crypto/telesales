@@ -31,11 +31,22 @@ const state = {
   activeArea: 'ALL',
   activeFilter: 'ALL',
   activeSearchQuery: '',
-  activeSort: 'id_asc',
+  activeSort: 'today_desc',
+  activeTodayFilter: 'all',
+  todayCalls: new Map(),
+  todayDate: '',
+  todayLoaded: false,
   activeAssigneeFilter: '',
   generation: 0,
   refreshing: false,
   currentRecordingContactId: null,
+  historyCustomerId: null,
+  historyRequest: 0,
+  historyActivities: new Map(),
+  deletingAttachments: new Set(),
+  recordingStarting: false,
+  recordingSaving: false,
+  recordingVersion: 0,
   activeAudioUrl: null,
   activeRecorder: null,
   activeRecordingStream: null,
@@ -91,6 +102,15 @@ async function logout(message = 'Đã đăng xuất khỏi hệ thống.') {
   state.profile = null;
   state.customers = [];
   state.profiles = [];
+  state.todayCalls.clear();
+  state.todayLoaded = false;
+  state.todayDate = '';
+  state.activeTodayFilter = 'all';
+  state.historyCustomerId = null;
+  state.historyRequest++;
+  state.historyActivities.clear();
+  state.deletingAttachments.clear();
+  if ($('#historyModal')?.open) $('#historyModal').close();
   state.selected.clear();
   try { await client.auth.signOut({scope: 'local'}); } catch {}
   sessionStorage.removeItem('telesales-team-auth');
@@ -148,21 +168,65 @@ async function bootstrap(session) {
   }
 }
 
+// Supabase returns one entry per visible customer (not one per call).
+// Page explicitly instead of depending on the server's 1,000-row limit.
+async function fetchTodayCalls() {
+  const day = dateVN(Date.now());
+  const calls = new Map();
+  for (let start = 0;; start += 1000) {
+    const {data, error} = await client.rpc('ts_today_calls')
+      .order('customer_id').range(start, start + 999);
+    if (error) throw error;
+    for (const row of data || []) {
+      if (row.last_call_at && dateVN(row.last_call_at) === day) {
+        calls.set(row.customer_id, row.last_call_at);
+      }
+    }
+    if ((data || []).length < 1000) break;
+  }
+  // A refresh crossing midnight must not keep yesterday's results.
+  if (day !== dateVN(Date.now())) throw new Error('Ngày đã đổi; đang chờ cập nhật.');
+  return {day, calls};
+}
+function todayReady() {
+  return state.todayLoaded && state.todayDate === dateVN(Date.now());
+}
+function todayCall(c) {
+  return todayReady() ? state.todayCalls.get(c.id) || null : null;
+}
+function markCallToday(cId) {
+  if (!todayReady()) return;
+  state.todayCalls.set(cId, new Date().toISOString());
+  renderContactCards();
+}
+
 async function refresh() {
   if (!state.profile || state.refreshing) return;
   state.refreshing = true;
   const gen = state.generation;
 
   try {
-    const [customers, profiles] = await Promise.all([
+    const [customers, profiles, today] = await Promise.all([
       allRows('ts_customers'),
-      admin() ? allRows('ts_profiles', 'id,full_name,role,active') : Promise.resolve([])
+      admin() ? allRows('ts_profiles', 'id,full_name,role,active') : Promise.resolve([]),
+      fetchTodayCalls().catch(error => {
+        console.warn('Không tải được cuộc gọi hôm nay:', error);
+        return null;
+      })
     ]);
 
     if (gen !== state.generation) return;
 
     state.customers = customers;
     state.profiles = profiles;
+    if (today) {
+      state.todayCalls = today.calls;
+      state.todayDate = today.day;
+      state.todayLoaded = true;
+    } else {
+      state.todayCalls.clear();
+      state.todayLoaded = false;
+    }
 
     updateAdminStaffDropdowns();
     updateStatusCounts();
@@ -307,6 +371,7 @@ function updateAdminStaffDropdowns() {
 // FILTER & RENDER CONTACT CARDS
 // ========================================================
 function filteredCustomers() {
+  const dayReady = todayReady();
   return state.customers.filter(c => {
     // 1. Area filter
     if (state.activeProvince !== 'ALL' && (c.province || 'Khác') !== state.activeProvince) return false;
@@ -328,7 +393,13 @@ function filteredCustomers() {
       }
     }
 
-    // 4. Search query
+    // 4. Daily call filter is separate from lifetime status (Chưa gọi).
+    if (dayReady) {
+      if (state.activeTodayFilter === 'called' && !state.todayCalls.has(c.id)) return false;
+      if (state.activeTodayFilter === 'uncalled' && state.todayCalls.has(c.id)) return false;
+    }
+
+    // 5. Search query
     if (state.activeSearchQuery) {
       const q = fold(state.activeSearchQuery);
       const corpus = fold(`${c.customer} ${c.contact} ${c.position} ${c.phone} ${c.email} ${c.address} ${c.area} ${c.province} ${c.legacy_sales_person} ${c.original_note} ${c.call_note} ${c.legacy_id}`);
@@ -339,27 +410,52 @@ function filteredCustomers() {
   });
 }
 
+// One shared ordering for rendering, paging and selecting all on current page.
+function sortedCustomers() {
+  const idOrder = (a,b) => (parseInt(a.legacy_id) || 0) - (parseInt(b.legacy_id) || 0)
+    || String(a.id).localeCompare(String(b.id));
+  const dayReady = todayReady();
+  return filteredCustomers().sort((a,b) => {
+    if (state.activeSort === 'today_desc') {
+      const tA = dayReady ? Date.parse(state.todayCalls.get(a.id) || '') || 0 : 0;
+      const tB = dayReady ? Date.parse(state.todayCalls.get(b.id) || '') || 0 : 0;
+      return tB - tA || idOrder(a,b);
+    }
+    if (state.activeSort === 'company_asc') return (a.customer || '').localeCompare(b.customer || '', 'vi') || idOrder(a,b);
+    if (state.activeSort === 'contact_asc') return (a.contact || '').localeCompare(b.contact || '', 'vi') || idOrder(a,b);
+    if (state.activeSort === 'status_asc') return (a.status || '').localeCompare(b.status || '', 'vi') || idOrder(a,b);
+    if (state.activeSort === 'updated_desc') return new Date(b.updated_at || 0) - new Date(a.updated_at || 0) || idOrder(a,b);
+    return idOrder(a,b);
+  });
+}
+
 function renderContactCards() {
   const container = $('#contactsContainer');
   const emptyEl = $('#emptyState');
   const countLabel = $('#renderedCountLabel');
   const paginationBar = $('#paginationBar');
 
-  const filtered = filteredCustomers();
-
-  // Sorting
-  filtered.sort((a, b) => {
-    if (state.activeSort === 'id_asc') return (parseInt(a.legacy_id) || 0) - (parseInt(b.legacy_id) || 0);
-    if (state.activeSort === 'company_asc') return (a.customer || '').localeCompare(b.customer || '', 'vi');
-    if (state.activeSort === 'contact_asc') return (a.contact || '').localeCompare(b.contact || '', 'vi');
-    if (state.activeSort === 'status_asc') return (a.status || '').localeCompare(b.status || '', 'vi');
-    if (state.activeSort === 'updated_desc') return new Date(b.updated_at || 0) - new Date(a.updated_at || 0);
-    return 0;
-  });
+  // Do not mislabel every customer as uncalled when the daily API is unavailable.
+  const dayReady = todayReady();
+  const dailySelect = $('#todayFilterSelect');
+  if (!dayReady) state.activeTodayFilter = 'all';
+  if (dailySelect) {
+    dailySelect.disabled = !dayReady;
+    dailySelect.value = state.activeTodayFilter;
+  }
+  const dayBadge = $('#todayCallsBadge');
+  if (dayBadge) {
+    dayBadge.textContent = dayReady
+      ? 'Đã gọi hôm nay: ' + state.customers.filter(c => state.todayCalls.has(c.id)).length
+      : 'Chưa tải được cuộc gọi hôm nay';
+  }
+  const filtered = sortedCustomers();
 
   if (countLabel) countLabel.textContent = `Hiển thị ${filtered.length} liên hệ`;
 
   if (filtered.length === 0) {
+    const selectAll = $('#selectAllCheckbox');
+    if (selectAll) { selectAll.checked = false; selectAll.indeterminate = false; }
     if (container) container.innerHTML = '';
     emptyEl?.classList.remove('hidden');
     paginationBar?.classList.add('hidden');
@@ -379,6 +475,12 @@ function renderContactCards() {
   if ($('#nextPageBtn')) $('#nextPageBtn').disabled = state.page >= totalPages - 1;
 
   const currentSlice = filtered.slice(state.page * state.pageSize, (state.page + 1) * state.pageSize);
+  const selectAll = $('#selectAllCheckbox');
+  if (selectAll) {
+    const selectedCount = currentSlice.filter(c => state.selected.has(c.id)).length;
+    selectAll.checked = currentSlice.length > 0 && selectedCount === currentSlice.length;
+    selectAll.indeterminate = selectedCount > 0 && selectedCount < currentSlice.length;
+  }
 
   // Profile lookup
   const profileMap = new Map(state.profiles.map(p => [p.id, p.full_name]));
@@ -393,7 +495,7 @@ function renderContactCards() {
     const assigneeName = c.assigned_to ? (profileMap.get(c.assigned_to) || 'Nhân viên') : (c.legacy_sales_person ? `Cũ: ${c.legacy_sales_person}` : 'Chưa giao');
 
     return `
-      <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 hover:border-blue-400 hover:shadow-md transition flex flex-col justify-between gap-3 relative">
+      <div class="bg-white rounded-2xl p-4 shadow-sm border ${todayCall(c) ? 'border-emerald-300' : 'border-slate-200'} hover:border-blue-400 hover:shadow-md transition flex flex-col justify-between gap-3 relative">
         
         <!-- Card Header: Company & Badges -->
         <div>
@@ -419,6 +521,7 @@ function renderContactCards() {
                   </span>
                 `}
                 ${c.origin ? `<span class="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">${escape(c.origin)}</span>` : ''}
+                ${todayCall(c) ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200"><i class="fa-solid fa-phone-volume"></i> Đã gọi hôm nay · ${new Date(todayCall(c)).toLocaleTimeString('vi-VN', {timeZone:'Asia/Ho_Chi_Minh',hour:'2-digit',minute:'2-digit',hour12:false})}</span>` : ''}
               </div>
               <h3 class="font-bold text-slate-900 text-sm mt-1.5 leading-snug tracking-tight">
                 ${escape(c.customer)}
@@ -582,6 +685,7 @@ async function persistContactUpdate(cId, status, callNote, forceCall = false) {
     });
     if (error) throw error;
 
+    if (eventType === 'call') markCallToday(cId);
     toast('Đã lưu kết quả lên hệ thống', 'success');
   } catch (err) {
     // Revert optimistic update
@@ -605,6 +709,12 @@ async function persistContactUpdate(cId, status, callNote, forceCall = false) {
 async function handleQuickCallClick(cId, phone) {
   const c = state.customers.find(item => item.id === cId);
   if (!c) return;
+  if (!phone) { toast('Khách hàng chưa có số điện thoại.', 'info'); return; }
+  if (state.recordingStarting || state.recordingSaving ||
+      (state.activeRecorder?.state === 'recording' && state.currentRecordingContactId !== cId)) {
+    toast('Vui lòng lưu hoặc hủy ghi âm hiện tại trước khi gọi khách khác.', 'info');
+    return;
+  }
   const nextStatus = (c.status === "Chưa gọi") ? "3. Hẹn gọi lại" : c.status;
   try {
     await persistContactUpdate(cId, nextStatus, c.call_note, true);
@@ -628,6 +738,10 @@ async function startVoiceRecording(customerId) {
   const c = state.customers.find(item => item.id === customerId);
   if (!c) return;
 
+  if (state.recordingStarting || state.recordingSaving) {
+    toast('Đang xử lý ghi âm. Vui lòng chờ.', 'info');
+    return;
+  }
   // If already recording for this customer, do nothing
   if (state.activeRecorder && state.activeRecorder.state === 'recording') {
     if (state.currentRecordingContactId === customerId) {
@@ -644,6 +758,8 @@ async function startVoiceRecording(customerId) {
     return;
   }
 
+  const recordingVersion = ++state.recordingVersion;
+  state.recordingStarting = true;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -653,6 +769,10 @@ async function startVoiceRecording(customerId) {
       }
     });
 
+    if (recordingVersion !== state.recordingVersion || !state.profile) {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
     state.activeRecordingStream = stream;
     state.recordedChunks = [];
     state.currentRecordingContactId = customerId;
@@ -672,7 +792,7 @@ async function startVoiceRecording(customerId) {
       new MediaRecorder(stream);
 
     recorder.ondataavailable = e => {
-      if (e.data && e.data.size > 0) {
+      if (recordingVersion === state.recordingVersion && e.data && e.data.size > 0) {
         state.recordedChunks.push(e.data);
       }
     };
@@ -699,18 +819,30 @@ async function startVoiceRecording(customerId) {
 
     toast(`Đang ghi âm cuộc gọi: ${c.customer}`, 'info');
   } catch (err) {
-    console.warn('Microphone permission or error:', err);
-    toast('Chưa cấp quyền Micro hoặc máy tính không có micro để ghi âm.', 'info');
+    if (recordingVersion === state.recordingVersion) {
+      cleanupRecordingUI();
+      console.warn('Microphone permission or error:', err);
+      toast('Chưa cấp quyền Micro hoặc máy tính không có micro để ghi âm.', 'info');
+    }
+  } finally {
+    if (recordingVersion === state.recordingVersion) state.recordingStarting = false;
   }
 }
 
 async function stopAndSaveVoiceRecording() {
+  if (state.recordingSaving || state.recordingStarting) return;
   if (!state.activeRecorder || state.activeRecorder.state === 'inactive') {
     cleanupRecordingUI();
     return;
   }
 
   const customerId = state.currentRecordingContactId;
+  const recordingVersion = state.recordingVersion;
+  const actorId = state.profile?.id;
+  if (!customerId || !actorId) { cleanupRecordingUI(); return; }
+  state.recordingSaving = true;
+  if ($('#btnStopAndSaveRecord')) $('#btnStopAndSaveRecord').disabled = true;
+  if ($('#btnCancelRecord')) $('#btnCancelRecord').disabled = true;
   const elapsedSec = Math.floor((Date.now() - state.recordingStartTime) / 1000);
   const m = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
   const s = String(elapsedSec % 60).padStart(2, '0');
@@ -721,6 +853,7 @@ async function stopAndSaveVoiceRecording() {
   return new Promise((resolve) => {
     state.activeRecorder.onstop = async () => {
       try {
+        if (recordingVersion !== state.recordingVersion || state.profile?.id !== actorId) return;
         const mime = state.activeRecorder?.mimeType || 'audio/webm';
         const ext = mime.includes('mp4') ? 'mp4' : mime.includes('ogg') ? 'ogg' : mime.includes('wav') ? 'wav' : 'webm';
         const blob = new Blob(state.recordedChunks, { type: mime });
@@ -731,17 +864,19 @@ async function stopAndSaveVoiceRecording() {
           state.activeRecordingStream = null;
         }
 
-        const fileName = `call_${Date.now()}.${ext}`;
-        const storagePath = `${customerId}/${state.profile.id}/${fileName}`;
+        if (!blob.size) throw new Error('Bản ghi âm trống. Không có file để lưu.');
+        const fileName = `call_${crypto.randomUUID()}.${ext}`;
+        const storagePath = `${customerId}/${actorId}/${fileName}`;
 
         // 1. Upload to Supabase Storage
         const { error: upErr } = await client.storage.from('telesales-audio').upload(storagePath, blob, {
           contentType: mime,
-          upsert: true
+          upsert: false
         });
         if (upErr) throw upErr;
 
         // 2. Log activity
+        if (recordingVersion !== state.recordingVersion || state.profile?.id !== actorId) return;
         const c = state.customers.find(item => item.id === customerId);
         const currentStatus = c ? c.status : '3. Hẹn gọi lại';
         const { error: rpcErr } = await client.rpc('ts_log_activity', {
@@ -754,13 +889,14 @@ async function stopAndSaveVoiceRecording() {
         });
         if (rpcErr) throw rpcErr;
 
+        markCallToday(customerId);
         toast(`Đã lưu bản ghi âm cuộc gọi (${durationText}) thành công!`, 'success');
         await refresh();
       } catch (err) {
         toast('Lỗi lưu file ghi âm: ' + errorText(err), 'error');
         console.error('Lỗi upload ghi âm:', err);
       } finally {
-        cleanupRecordingUI();
+        if (recordingVersion === state.recordingVersion) cleanupRecordingUI();
         resolve();
       }
     };
@@ -770,6 +906,7 @@ async function stopAndSaveVoiceRecording() {
 }
 
 function cancelVoiceRecording() {
+  if (state.recordingSaving) return;
   if (state.activeRecorder && state.activeRecorder.state !== 'inactive') {
     state.activeRecorder.onstop = null;
     state.activeRecorder.stop();
@@ -783,6 +920,21 @@ function cancelVoiceRecording() {
 }
 
 function cleanupRecordingUI() {
+  state.recordingVersion++;
+  state.recordingStarting = false;
+  state.recordingSaving = false;
+  const recorder = state.activeRecorder;
+  if (recorder && recorder.state !== 'inactive') {
+    recorder.onstop = null;
+    recorder.ondataavailable = null;
+    recorder.stop();
+  }
+  if (state.activeRecordingStream) {
+    state.activeRecordingStream.getTracks().forEach(t => t.stop());
+    state.activeRecordingStream = null;
+  }
+  if ($('#btnStopAndSaveRecord')) $('#btnStopAndSaveRecord').disabled = false;
+  if ($('#btnCancelRecord')) $('#btnCancelRecord').disabled = false;
   state.activeRecorder = null;
   state.recordedChunks = [];
   state.currentRecordingContactId = null;
@@ -896,16 +1048,20 @@ async function openHistoryModal(cId) {
   const c = state.customers.find(item => item.id === cId);
   if (!c) return;
 
-  state.currentRecordingContactId = cId;
+  state.historyCustomerId = cId;
+  const request = ++state.historyRequest;
+  state.historyActivities.clear();
+  if ($('#historyActionStatus')) $('#historyActionStatus').textContent = '';
   if ($('#historyCustomerName')) $('#historyCustomerName').textContent = c.customer;
   const container = $('#historyTimeline');
   container.innerHTML = '<p class="text-slate-400 py-4 text-center">Đang tải lịch sử chăm sóc...</p>';
-  $('#historyModal').showModal();
+  if (!$('#historyModal').open) $('#historyModal').showModal();
 
   try {
     const {data, error} = await client.from('ts_activities').select('*').eq('customer_id', cId).order('created_at', {ascending: false});
     if (error) throw error;
 
+    if (request !== state.historyRequest || state.historyCustomerId !== cId) return;
     if (!data || data.length === 0) {
       container.innerHTML = '<p class="text-slate-400 py-4 text-center">Chưa có lịch sử chăm sóc nào cho khách hàng này.</p>';
       return;
@@ -926,11 +1082,14 @@ async function openHistoryModal(cId) {
       }
     }));
 
+    if (request !== state.historyRequest || state.historyCustomerId !== cId) return;
+    state.historyActivities = new Map(data.map(act => [String(act.id), act]));
     container.innerHTML = data.map(act => {
       const typeLabel = act.event_type === 'call' ? 'Cuộc gọi' :
         act.event_type === 'note' ? 'Ghi chú' :
         act.event_type === 'assignment' ? 'Phân công' : 'Dữ liệu cũ';
       const audioUrl = audioUrlMap.get(act.id);
+      const canDelete = !!act.attachment_path && (admin() || act.actor_id === state.profile?.id);
 
       return `
         <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-1.5">
@@ -943,24 +1102,79 @@ async function openHistoryModal(cId) {
           </div>
           ${act.result ? `<div class="font-semibold text-slate-800 text-[11.5px]">Kết quả: <span class="text-blue-600">${escape(act.result)}</span></div>` : ''}
           <p class="text-slate-600 text-xs whitespace-pre-wrap">${escape(act.note || '')}</p>
-          ${audioUrl ? `
-            <div class="mt-2 p-2 bg-white rounded-xl border border-rose-200/80 shadow-xs flex flex-col gap-1.5">
-              <div class="flex items-center justify-between text-[11px] font-semibold text-rose-600">
+          ${act.attachment_path ? `
+            <div class="mt-2 p-2 bg-white rounded-xl border border-rose-200/80 shadow-xs flex flex-col gap-2">
+              <div class="flex items-center justify-between flex-wrap gap-2 text-[11px] font-semibold text-rose-600">
                 <span class="flex items-center gap-1.5">
-                  <i class="fa-solid fa-microphone-lines text-xs animate-pulse"></i> File ghi âm cuộc gọi
+                  <i class="fa-solid fa-microphone-lines text-xs"></i> File ghi âm cuộc gọi
                 </span>
-                <a href="${escape(audioUrl)}" target="_blank" rel="noopener noreferrer" download="ghi_am_${act.id.slice(0,8)}.webm" class="text-blue-600 hover:text-blue-800 flex items-center gap-1 text-[10.5px]">
-                  <i class="fa-solid fa-download"></i> Tải về
-                </a>
+                <div class="flex items-center gap-2">
+                  ${audioUrl ? `<a href="${escape(audioUrl)}" target="_blank" rel="noopener noreferrer" download="ghi_am_${escape(act.id.slice(0,8))}" class="text-blue-600 hover:text-blue-800 flex items-center gap-1 text-[10.5px]">
+                    <i class="fa-solid fa-download"></i> Tải về
+                  </a>` : ''}
+                  ${canDelete ? `<button type="button" data-delete-audio="${escape(act.id)}" ${state.deletingAttachments.has(String(act.id)) ? 'disabled' : ''} class="px-2 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100 font-bold disabled:opacity-50" title="Xóa file ghi âm, giữ nguyên lịch sử cuộc gọi"><i class="fa-solid fa-trash"></i> Xóa ghi âm</button>` : ''}
+                </div>
               </div>
-              <audio controls preload="metadata" class="w-full h-8" src="${escape(audioUrl)}"></audio>
+              ${audioUrl ? `<audio controls preload="metadata" class="w-full h-8" src="${escape(audioUrl)}"></audio>` : '<p class="text-slate-500">Không mở được file ghi âm.</p>'}
             </div>
-          ` : ''}
+          ` : act.attachment_deleted_at ? `<p class="text-slate-500 text-[11px]"><i class="fa-solid fa-trash"></i> Đã xóa ghi âm · ${escape(formatTime(act.attachment_deleted_at))}</p>` : ''}
         </div>
       `;
     }).join('');
   } catch (err) {
-    container.innerHTML = `<p class="text-rose-500 py-4 text-center">${escape(errorText(err))}</p>`;
+    if (request === state.historyRequest && state.historyCustomerId === cId) {
+      container.innerHTML = `<p class="text-rose-500 py-4 text-center">${escape(errorText(err))}</p>`;
+    }
+  }
+}
+
+function historyStatus(message, ok = false) {
+  const el = $('#historyActionStatus');
+  if (!el) return;
+  el.textContent = message;
+  el.className = ok ? 'text-emerald-700 text-xs my-2' : 'text-rose-700 text-xs my-2';
+}
+
+async function deleteAudioAttachment(activityId, button) {
+  const id = String(activityId);
+  const act = state.historyActivities.get(id);
+  if (!act?.attachment_path || state.deletingAttachments.has(id)) return;
+  if (!admin() && act.actor_id !== state.profile?.id) return;
+  if (!window.confirm('Xóa vĩnh viễn file ghi âm này? Lịch sử cuộc gọi và ghi chú vẫn được giữ nguyên.')) return;
+  const path = act.attachment_path;
+  const customerId = act.customer_id;
+  const generation = state.generation;
+  state.deletingAttachments.add(id);
+  if (button) button.disabled = true;
+  historyStatus('Đang xóa file ghi âm...');
+  try {
+    // Delete actual bytes through Storage API, never by deleting storage.objects in SQL.
+    const {error: storageError} = await client.storage.from('telesales-audio').remove([path]);
+    if (generation !== state.generation) return;
+    // Finalization verifies authorization, exact path and the file no longer exists.
+    // It is safe to retry when file removal succeeded but the first metadata update failed.
+    const {data, error} = await client.rpc('ts_finalize_audio_delete', {
+      p_activity_id: act.id, p_attachment_path: path
+    });
+    if (error) throw storageError || error;
+    if (data !== true) throw new Error('Chưa xác nhận được xóa ghi âm.');
+    if (generation !== state.generation) return;
+    if (state.historyCustomerId === customerId && $('#historyModal')?.open) {
+      await openHistoryModal(customerId);
+      if (state.historyCustomerId === customerId && $('#historyModal')?.open) {
+        historyStatus('Đã xóa ghi âm. Lịch sử cuộc gọi và ghi chú vẫn được giữ nguyên.', true);
+      }
+    }
+    toast('Đã xóa file ghi âm.', 'success');
+  } catch (err) {
+    if (generation === state.generation) {
+      const message = 'Chưa hoàn tất xóa ghi âm: ' + errorText(err) + '. Có thể thử lại.';
+      if (state.historyCustomerId === customerId) historyStatus(message);
+      toast(message, 'error');
+    }
+  } finally {
+    state.deletingAttachments.delete(id);
+    if (button) button.disabled = false;
   }
 }
 
@@ -1057,6 +1271,13 @@ function setupListeners() {
   // Sort change
   $('#sortBySelect')?.addEventListener('change', e => {
     state.activeSort = e.target.value;
+    state.page = 0;
+    renderContactCards();
+  });
+
+  $('#todayFilterSelect')?.addEventListener('change', e => {
+    state.activeTodayFilter = e.target.value;
+    state.page = 0;
     renderContactCards();
   });
 
@@ -1106,7 +1327,9 @@ function setupListeners() {
     state.activeSearchQuery = '';
     $('#clearSearchBtn').classList.add('hidden');
     state.activeFilter = 'ALL';
+    state.activeTodayFilter = 'all';
     state.activeAssigneeFilter = '';
+    state.page = 0;
     if ($('#filterAssignee')) $('#filterAssignee').value = '';
     $$('[data-status-filter]').forEach(b => {
       b.className = b.dataset.statusFilter === 'ALL' ?
@@ -1205,7 +1428,7 @@ function setupListeners() {
 
   // Select all checkbox
   $('#selectAllCheckbox')?.addEventListener('change', e => {
-    const currentSlice = filteredCustomers().slice(state.page * state.pageSize, (state.page + 1) * state.pageSize);
+    const currentSlice = sortedCustomers().slice(state.page * state.pageSize, (state.page + 1) * state.pageSize);
     currentSlice.forEach(c => {
       e.target.checked ? state.selected.add(c.id) : state.selected.delete(c.id);
     });
@@ -1282,6 +1505,16 @@ function setupListeners() {
     cancelVoiceRecording();
   });
 
+  $('#historyTimeline')?.addEventListener('click', e => {
+    const btn = e.target.closest('[data-delete-audio]');
+    if (btn) deleteAudioAttachment(btn.dataset.deleteAudio, btn);
+  });
+  $('#historyModal')?.addEventListener('close', () => {
+    state.historyCustomerId = null;
+    state.historyRequest++;
+    state.historyActivities.clear();
+  });
+
   // Upload button in history modal
   $('#btnUploadAudioHistory')?.addEventListener('click', () => {
     $('#nativeAudioFileInput').click();
@@ -1290,12 +1523,12 @@ function setupListeners() {
   // Native audio file upload
   $('#nativeAudioFileInput')?.addEventListener('change', async e => {
     const file = e.target.files[0];
-    const cId = state.currentRecordingContactId;
+    const cId = state.historyCustomerId;
     if (!file || !cId) return;
 
     try {
       toast('Đang tải file ghi âm lên Supabase...', 'info');
-      const storagePath = `${cId}/${state.profile.id}/${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const storagePath = `${cId}/${state.profile.id}/${crypto.randomUUID()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
       const {error: upErr} = await client.storage.from('telesales-audio').upload(storagePath, file);
       if (upErr) throw upErr;
 
@@ -1303,6 +1536,7 @@ function setupListeners() {
         p_id: crypto.randomUUID(),
         p_customer_id: cId,
         p_event_type: 'note',
+        p_result: null,
         p_note: `Đã đính kèm file ghi âm: ${file.name}`,
         p_attachment_path: storagePath
       });
@@ -1310,7 +1544,7 @@ function setupListeners() {
 
       toast('Đã lưu file ghi âm thành công!', 'success');
       await refresh();
-      if ($('#historyModal')?.open) {
+      if ($('#historyModal')?.open && state.historyCustomerId === cId) {
         openHistoryModal(cId);
       }
     } catch (err) {
@@ -1509,6 +1743,14 @@ setInterval(() => {
     refresh();
   }
 }, 20000);
+
+// Resume daily badges immediately when returning to the tab.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.profile) {
+    if (!todayReady()) renderContactCards();
+    refresh();
+  }
+});
 
 // Initialize Client
 if (!configured || !window.supabase?.createClient) {
