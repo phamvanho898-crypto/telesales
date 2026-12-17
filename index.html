@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="./assets/style.css">
   <script src="./assets/vendor/supabase-2.118.0.js" defer></script>
   <script src="./config.js" defer></script>
-  <script type="module" src="./assets/app.js"></script>
+  <script type="module" src="./assets/app.js?v=20261217"></script>
 </head>
 <body class="bg-slate-100 text-slate-800 min-h-screen flex flex-col antialiased">
 
@@ -194,7 +194,13 @@
 
         <!-- Filter Pills Scrollable -->
         <div class="flex items-center gap-1.5 overflow-x-auto custom-scrollbar pb-1 text-xs">
-          <button data-status-filter="ALL" id="filterBtn-all" class="px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap bg-blue-600 text-white shadow-sm transition">
+          <button data-status-filter="CALLED" id="filterBtn-called" aria-pressed="true" class="px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap bg-blue-600 text-white shadow-sm transition">
+            <i class="fa-solid fa-phone text-[10px]"></i> Đã gọi (<span id="count-called">—</span>)
+          </button>
+          <button data-status-filter="TODAY" id="filterBtn-today" aria-pressed="false" class="px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-emerald-300 transition">
+            Hôm nay (<span id="count-today">—</span>)
+          </button>
+          <button data-status-filter="ALL" id="filterBtn-all" aria-pressed="false" class="px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-slate-300 transition">
             Tất cả (<span id="count-all">0</span>)
           </button>
           <button data-status-filter="Chưa gọi" id="filterBtn-chua-goi" class="px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-slate-300 transition">
@@ -250,6 +256,8 @@
           <div class="flex items-center gap-1 text-xs">
             <label class="text-slate-400 text-[11px]">Sắp xếp:</label>
             <select id="sortBySelect" class="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-500">
+              <option value="call_desc" selected>Cuộc gọi gần nhất</option>
+              <option value="call_asc">Cuộc gọi cũ nhất</option>
               <option value="id_asc">STT Mặc định</option>
               <option value="company_asc">Tên Công Ty (A-Z)</option>
               <option value="contact_asc">Tên Người Liên Hệ (A-Z)</option>
@@ -258,6 +266,8 @@
             </select>
           </div>
         </div>
+
+        <div id="callHistoryWarning" class="hidden mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">Chưa đồng bộ được nhật ký cuộc gọi. Ngày gọi có thể chưa cập nhật; bấm Cập nhật để thử lại hoặc chọn Tất cả để xem danh bạ.</div>
 
         <!-- Bulk Bar for Admin -->
         <div id="bulkBar" class="admin-only hidden bg-blue-50/80 border border-blue-200 px-4 py-2 rounded-xl mb-3 flex items-center justify-between flex-wrap gap-2 text-xs">
@@ -300,8 +310,8 @@
           <div class="w-14 h-14 mx-auto rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center text-2xl mb-3">
             <i class="fa-solid fa-address-book"></i>
           </div>
-          <h3 class="text-sm font-bold text-slate-700">Không tìm thấy liên hệ phù hợp</h3>
-          <p class="text-xs text-slate-400 mt-1">Thử thay đổi từ khóa tìm kiếm hoặc chọn khu vực khác.</p>
+          <h3 id="emptyTitle" class="text-sm font-bold text-slate-700">Không tìm thấy liên hệ phù hợp</h3>
+          <p class="text-xs text-slate-400 mt-1">Chọn Tất cả để xem toàn bộ danh bạ, hoặc thay đổi bộ lọc tìm kiếm.</p>
           <button id="resetFiltersBtn" class="mt-4 px-4 py-2 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-xl text-xs font-semibold transition">
             Đặt lại tất cả bộ lọc
           </button>
