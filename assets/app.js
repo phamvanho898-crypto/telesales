@@ -1,4 +1,5 @@
 import {STATUSES, parseLegacyContacts, normalizeLogs, legacyLogKey, reportBounds, csvCell} from './migration.js';
+import {buildLastCalls, rememberCall, matchesCallFilter, compareLastCall, callDay, callDayLabel} from './call-home.js?v=20261217';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -23,15 +24,17 @@ const STATUS_CONFIG = {
 const state = {
   profile: null,
   customers: [],
+  lastCalls: new Map(),
+  callHistoryReady: false,
   profiles: [],
   selected: new Set(),
   page: 0,
   pageSize: 20,
   activeProvince: 'ALL',
   activeArea: 'ALL',
-  activeFilter: 'ALL',
+  activeFilter: 'CALLED',
   activeSearchQuery: '',
-  activeSort: 'id_asc',
+  activeSort: 'call_desc',
   activeAssigneeFilter: '',
   generation: 0,
   refreshing: false,
@@ -90,6 +93,12 @@ async function logout(message = 'Đã đăng xuất khỏi hệ thống.') {
   state.generation++;
   state.profile = null;
   state.customers = [];
+  state.lastCalls.clear();
+  state.callHistoryReady = false;
+  state.activeFilter = 'CALLED';
+  state.activeSort = 'call_desc';
+  if ($('#sortBySelect')) $('#sortBySelect').value = state.activeSort;
+  syncFilterPills();
   state.profiles = [];
   state.selected.clear();
   try { await client.auth.signOut({scope: 'local'}); } catch {}
@@ -102,10 +111,10 @@ async function logout(message = 'Đã đăng xuất khỏi hệ thống.') {
   }
 }
 
-async function allRows(table, columns = '*') {
+async function allRows(table, columns = '*', filter = q => q) {
   const output = [];
   for (let start = 0;; start += 1000) {
-    const {data, error} = await client.from(table).select(columns).order('id').range(start, start + 999);
+    const {data, error} = await filter(client.from(table).select(columns)).order('id').range(start, start + 999);
     if (error) throw error;
     output.push(...data);
     if (data.length < 1000) return output;
@@ -154,15 +163,28 @@ async function refresh() {
   const gen = state.generation;
 
   try {
-    const [customers, profiles] = await Promise.all([
+    const [customers, profiles, history] = await Promise.all([
       allRows('ts_customers'),
-      admin() ? allRows('ts_profiles', 'id,full_name,role,active') : Promise.resolve([])
+      admin() ? allRows('ts_profiles', 'id,full_name,role,active') : Promise.resolve([]),
+      allRows('ts_activities', 'id,customer_id,created_at,event_type', q => q.eq('event_type', 'call'))
+        .then(rows => ({rows})).catch(error => ({error}))
     ]);
 
     if (gen !== state.generation) return;
 
     state.customers = customers;
     state.profiles = profiles;
+    if (!history.error) {
+      state.lastCalls = buildLastCalls(history.rows);
+      state.callHistoryReady = true;
+    }
+    const warning = $('#callHistoryWarning');
+    if (warning) warning.classList.toggle('hidden', !history.error);
+    // In case the history query fails on initial load, keep the directory usable.
+    if (history.error && !state.callHistoryReady && ['CALLED','TODAY'].includes(state.activeFilter)) {
+      state.activeFilter = 'ALL';
+      syncFilterPills();
+    }
 
     updateAdminStaffDropdowns();
     updateStatusCounts();
@@ -247,6 +269,15 @@ function resetAreaFilter() {
 // ========================================================
 // STATUS COUNTS & PROGRESS
 // ========================================================
+function syncFilterPills() {
+  $$('[data-status-filter]').forEach(b => {
+    const active = b.dataset.statusFilter === state.activeFilter;
+    b.className = active
+      ? 'px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap bg-blue-600 text-white shadow-sm transition'
+      : 'px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-slate-300 transition';
+    b.setAttribute('aria-pressed', String(active));
+  });
+}
 function updateStatusCounts() {
   const counts = {
     ALL: state.customers.length,
@@ -277,6 +308,11 @@ function updateStatusCounts() {
     if (el) el.textContent = text;
   };
 
+  const today = callDay(new Date());
+  const withCalls = state.customers.filter(c => matchesCallFilter(c, state.lastCalls, 'CALLED', today));
+  const calledToday = withCalls.filter(c => matchesCallFilter(c, state.lastCalls, 'TODAY', today));
+  setText('count-called', state.callHistoryReady ? withCalls.length : '—');
+  setText('count-today', state.callHistoryReady ? calledToday.length : '—');
   setText('count-all', counts.ALL);
   setText('count-chua-goi', counts['Chưa gọi']);
   setText('count-hen-goi-lai', counts['Hẹn gọi lại']);
@@ -307,7 +343,9 @@ function updateAdminStaffDropdowns() {
 // FILTER & RENDER CONTACT CARDS
 // ========================================================
 function filteredCustomers() {
+  const today = callDay(new Date());
   return state.customers.filter(c => {
+    if (!matchesCallFilter(c, state.lastCalls, state.activeFilter, today)) return false;
     // 1. Area filter
     if (state.activeProvince !== 'ALL' && (c.province || 'Khác') !== state.activeProvince) return false;
     if (state.activeArea !== 'ALL' && (c.area || 'Khác') !== state.activeArea) return false;
@@ -339,16 +377,10 @@ function filteredCustomers() {
   });
 }
 
-function renderContactCards() {
-  const container = $('#contactsContainer');
-  const emptyEl = $('#emptyState');
-  const countLabel = $('#renderedCountLabel');
-  const paginationBar = $('#paginationBar');
-
-  const filtered = filteredCustomers();
-
-  // Sorting
-  filtered.sort((a, b) => {
+function sortedCustomers() {
+  return filteredCustomers().sort((a, b) => {
+    if (state.activeSort === 'call_desc') return compareLastCall(a, b, state.lastCalls);
+    if (state.activeSort === 'call_asc') return compareLastCall(a, b, state.lastCalls, true);
     if (state.activeSort === 'id_asc') return (parseInt(a.legacy_id) || 0) - (parseInt(b.legacy_id) || 0);
     if (state.activeSort === 'company_asc') return (a.customer || '').localeCompare(b.customer || '', 'vi');
     if (state.activeSort === 'contact_asc') return (a.contact || '').localeCompare(b.contact || '', 'vi');
@@ -356,6 +388,20 @@ function renderContactCards() {
     if (state.activeSort === 'updated_desc') return new Date(b.updated_at || 0) - new Date(a.updated_at || 0);
     return 0;
   });
+}
+
+function renderContactCards() {
+  const container = $('#contactsContainer');
+  const emptyEl = $('#emptyState');
+  const countLabel = $('#renderedCountLabel');
+  const paginationBar = $('#paginationBar');
+  const filtered = sortedCustomers();
+  const historyMode = ['CALLED','TODAY'].includes(state.activeFilter);
+  const emptyTitle = $('#emptyTitle');
+  if (emptyTitle) emptyTitle.textContent = historyMode
+    ? (state.activeFilter === 'TODAY' ? 'Chưa tìm thấy cuộc gọi hôm nay' : 'Chưa tìm thấy liên hệ đã gọi')
+    : 'Không tìm thấy liên hệ phù hợp';
+  if ($('#selectAllCheckbox')) $('#selectAllCheckbox').checked = false;
 
   if (countLabel) countLabel.textContent = `Hiển thị ${filtered.length} liên hệ`;
 
@@ -383,8 +429,19 @@ function renderContactCards() {
   // Profile lookup
   const profileMap = new Map(state.profiles.map(p => [p.id, p.full_name]));
 
+  // Group by Vietnam calendar day when sorting by the latest call.
+  const grouped = state.callHistoryReady && ['call_desc','call_asc'].includes(state.activeSort);
+  const today = callDay(new Date());
+  let previousDay = null;
+  if ($('#selectAllCheckbox')) $('#selectAllCheckbox').checked = currentSlice.length > 0 && currentSlice.every(c => state.selected.has(c.id));
   // Build Cards HTML
   container.innerHTML = currentSlice.map(c => {
+    const lastCall = state.lastCalls.get(c.id);
+    const day = callDay(lastCall);
+    const dayHeader = grouped && day !== previousDay
+      ? `<div class="col-span-full flex items-center gap-2 py-1.5"><h2 class="text-xs font-bold ${day === today ? 'text-emerald-700' : 'text-slate-700'}">${escape(callDayLabel(day, today))}</h2><span class="flex-1 border-t border-slate-200"></span></div>`
+      : '';
+    previousDay = day;
     const statusCfg = STATUS_CONFIG[c.status] || STATUS_CONFIG["Chưa gọi"];
     const hasAudio = !!c.call_note?.includes('audio:') || false;
     const cleanPhone = (c.phone || '').replace(/[^0-9+]/g, '');
@@ -393,6 +450,7 @@ function renderContactCards() {
     const assigneeName = c.assigned_to ? (profileMap.get(c.assigned_to) || 'Nhân viên') : (c.legacy_sales_person ? `Cũ: ${c.legacy_sales_person}` : 'Chưa giao');
 
     return `
+      ${dayHeader}
       <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200 hover:border-blue-400 hover:shadow-md transition flex flex-col justify-between gap-3 relative">
         
         <!-- Card Header: Company & Badges -->
@@ -455,6 +513,7 @@ function renderContactCards() {
             ` : ''}
           </div>
 
+          ${lastCall ? `<div class="mt-2 inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${day === today ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-blue-50 text-blue-700 border border-blue-100'}"><i class="fa-solid fa-phone text-[10px]"></i> Lần gọi gần nhất: ${escape(formatTime(lastCall))}</div>` : ''}
           <!-- Address & KCN -->
           <div class="mt-2 text-slate-500 text-[11px] flex items-start gap-1.5 leading-relaxed">
             <i class="fa-solid fa-location-dot text-rose-500 mt-0.5 text-[10px] flex-shrink-0"></i>
@@ -573,8 +632,10 @@ async function persistContactUpdate(cId, status, callNote, forceCall = false) {
     // 1. Log activity in ts_activities
     const eventType = (forceCall || statusChanged) ? 'call' : 'note';
     const noteText = newNote || (statusChanged ? `Chuyển trạng thái sang: ${newStatus}` : (forceCall ? 'Thực hiện cuộc gọi' : '(Không có ghi chú)'));
+    const activityId = crypto.randomUUID();
+    const activityGeneration = state.generation;
     const { error } = await client.rpc('ts_log_activity', {
-      p_id: crypto.randomUUID(),
+      p_id: activityId,
       p_customer_id: cId,
       p_event_type: eventType,
       p_result: newStatus,
@@ -582,6 +643,20 @@ async function persistContactUpdate(cId, status, callNote, forceCall = false) {
     });
     if (error) throw error;
 
+    if (eventType === 'call') {
+      try {
+        // Use the timestamp generated by Supabase, never the note update time.
+        const {data: savedCall, error: readError} = await client.from('ts_activities')
+          .select('customer_id,created_at,event_type').eq('id', activityId).single();
+        if (activityGeneration === state.generation && !readError && savedCall) {
+          rememberCall(state.lastCalls, savedCall);
+          updateStatusCounts();
+          renderContactCards();
+        }
+      } catch (historyError) {
+        console.warn('Lịch sử cuộc gọi sẽ được đồng bộ trong lần làm mới kế tiếp.', historyError);
+      }
+    }
     toast('Đã lưu kết quả lên hệ thống', 'success');
   } catch (err) {
     // Revert optimistic update
@@ -1057,6 +1132,7 @@ function setupListeners() {
   // Sort change
   $('#sortBySelect')?.addEventListener('change', e => {
     state.activeSort = e.target.value;
+    state.page = 0;
     renderContactCards();
   });
 
@@ -1071,13 +1147,11 @@ function setupListeners() {
   $$('[data-status-filter]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.activeFilter = btn.dataset.statusFilter;
-      $$('[data-status-filter]').forEach(b => {
-        if (b.dataset.statusFilter === state.activeFilter) {
-          b.className = "px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap bg-blue-600 text-white shadow-sm transition";
-        } else {
-          b.className = "px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-slate-300 transition";
-        }
-      });
+      if (['CALLED','TODAY'].includes(state.activeFilter)) {
+        state.activeSort = 'call_desc';
+        if ($('#sortBySelect')) $('#sortBySelect').value = state.activeSort;
+      }
+      syncFilterPills();
       state.page = 0;
       renderContactCards();
     });
@@ -1108,11 +1182,7 @@ function setupListeners() {
     state.activeFilter = 'ALL';
     state.activeAssigneeFilter = '';
     if ($('#filterAssignee')) $('#filterAssignee').value = '';
-    $$('[data-status-filter]').forEach(b => {
-      b.className = b.dataset.statusFilter === 'ALL' ?
-        "px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap bg-blue-600 text-white shadow-sm transition" :
-        "px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-slate-300 transition";
-    });
+    syncFilterPills();
     renderContactCards();
   });
 
@@ -1205,7 +1275,7 @@ function setupListeners() {
 
   // Select all checkbox
   $('#selectAllCheckbox')?.addEventListener('change', e => {
-    const currentSlice = filteredCustomers().slice(state.page * state.pageSize, (state.page + 1) * state.pageSize);
+    const currentSlice = sortedCustomers().slice(state.page * state.pageSize, (state.page + 1) * state.pageSize);
     currentSlice.forEach(c => {
       e.target.checked ? state.selected.add(c.id) : state.selected.delete(c.id);
     });
