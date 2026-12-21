@@ -43,6 +43,8 @@ const state = {
   historyRequest: 0,
   historyActivities: new Map(),
   deletingAttachments: new Set(),
+  callLaunching: false,
+  micTesting: false,
   recordingStarting: false,
   recordingSaving: false,
   recordingVersion: 0,
@@ -97,6 +99,10 @@ function copyToClipboard(text) {
 // ========================================================
 async function logout(message = 'Đã đăng xuất khỏi hệ thống.') {
   cleanupRecordingUI();
+  state.callLaunching = false;
+  state.micTesting = false;
+  if ($('#testMicBtn')) $('#testMicBtn').disabled = false;
+  $('#microphoneStatus')?.classList.add('hidden');
   state.generation++;
   state.profile = null;
   state.customers = [];
@@ -689,28 +695,103 @@ async function persistContactUpdate(cId, status, callNote, forceCall = false) {
 // ========================================================
 // ACTIONS: CALL, ZALO, EXCEL, AUDIO
 // ========================================================
+// Microphone status is independent of short-lived notifications.
+function showMicrophoneStatus(message, ok = false) {
+  const status = $('#microphoneStatus');
+  if (!status) return;
+  status.textContent = message;
+  status.className = 'rounded-lg px-3 py-2 text-xs font-medium ' +
+    (ok ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-900');
+}
+function microphoneError(err) {
+  switch (err?.name) {
+    case 'NotAllowedError':
+    case 'PermissionDeniedError':
+    case 'SecurityError':
+      return 'Microphone chưa được cho phép. Bấm biểu tượng cài đặt trang bên trái địa chỉ website, chọn Microphone → Cho phép, rồi thử lại.';
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return 'Không tìm thấy microphone. Hãy kiểm tra thiết bị đầu vào âm thanh.';
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return 'Không mở được microphone. Kiểm tra quyền Microphone của Windows và ứng dụng khác đang sử dụng mic.';
+    default:
+      return 'Không thể khởi động microphone (' + (err?.name || 'lỗi không xác định') + '). Hãy thử Kiểm tra mic.';
+  }
+}
+function requestMicrophone() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    const error = new Error('Microphone không được hỗ trợ');
+    error.name = 'NotSupportedError';
+    return Promise.reject(error);
+  }
+  return navigator.mediaDevices.getUserMedia({
+    audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}
+  });
+}
+async function testMicrophone() {
+  if (!state.profile || state.micTesting || state.callLaunching || state.recordingStarting || state.recordingSaving || state.activeRecorder?.state === 'recording') {
+    toast('Hãy hoàn tất ghi âm hiện tại trước khi kiểm tra mic.', 'info');
+    return;
+  }
+  state.micTesting = true;
+  const generation = state.generation;
+  if ($('#testMicBtn')) $('#testMicBtn').disabled = true;
+  let stream;
+  try {
+    stream = await requestMicrophone();
+    if (generation !== state.generation) return;
+    if (!stream.getAudioTracks().some(track => track.readyState === 'live')) {
+      const error = new Error('Không có luồng âm thanh hoạt động');
+      error.name = 'NotReadableError';
+      throw error;
+    }
+    showMicrophoneStatus('Microphone đã sẵn sàng. Bây giờ có thể bấm Gọi ngay.', true);
+    toast('Microphone hoạt động.', 'success');
+  } catch (err) {
+    if (generation === state.generation) {
+      console.warn('Microphone test:', err);
+      showMicrophoneStatus(microphoneError(err));
+      toast('Không mở được microphone. Xem hướng dẫn bên trên.', 'error');
+    }
+  } finally {
+    // Test opens the microphone only briefly; never records or uploads.
+    stream?.getTracks().forEach(track => track.stop());
+    if (generation === state.generation) {
+      state.micTesting = false;
+      if ($('#testMicBtn')) $('#testMicBtn').disabled = false;
+    }
+  }
+}
 async function handleQuickCallClick(cId, phone) {
   const c = state.customers.find(item => item.id === cId);
-  if (!c) return;
+  if (!c || !state.profile) return;
   if (!phone) { toast('Khách hàng chưa có số điện thoại.', 'info'); return; }
-  if (state.recordingStarting || state.recordingSaving ||
+  if (state.callLaunching || state.micTesting || state.recordingStarting || state.recordingSaving ||
       (state.activeRecorder?.state === 'recording' && state.currentRecordingContactId !== cId)) {
-    toast('Vui lòng lưu hoặc hủy ghi âm hiện tại trước khi gọi khách khác.', 'info');
+    toast('Vui lòng hoàn tất ghi âm hoặc thao tác hiện tại trước khi gọi khách khác.', 'info');
     return;
   }
-  const nextStatus = (c.status === "Chưa gọi") ? "3. Hẹn gọi lại" : c.status;
+  const generation = state.generation;
+  state.callLaunching = true;
+  let recording;
   try {
+    // Begin the permission request inside the user's click, before any network
+    // requests or tel: navigation can dismiss the browser's permission prompt.
+    recording = await startVoiceRecording(cId);
+    if (generation !== state.generation || recording?.cancelled) return;
+    if (!recording?.ok && !window.confirm('Microphone chưa sẵn sàng. Tiếp tục gọi điện mà không ghi âm?')) return;
+    const nextStatus = (c.status === 'Chưa gọi') ? '3. Hẹn gọi lại' : c.status;
     await persistContactUpdate(cId, nextStatus, c.call_note, true);
-  } catch (err) {
-    // Error is already toasted and reverted in persistContactUpdate
-    return;
-  }
-
-  // Tự động kích hoạt ghi âm cuộc gọi trên Web qua Micro
-  startVoiceRecording(cId);
-
-  if (phone) {
+    if (generation !== state.generation || !state.profile) return;
     window.location.href = 'tel:' + phone;
+  } catch (err) {
+    // If logging fails, do not keep an accidental newly started recording.
+    if (generation === state.generation && recording?.started && state.currentRecordingContactId === cId) {
+      cleanupRecordingUI();
+    }
+  } finally {
+    if (generation === state.generation) state.callLaunching = false;
   }
 }
 
@@ -719,42 +800,36 @@ async function handleQuickCallClick(cId, phone) {
 // ========================================================
 async function startVoiceRecording(customerId) {
   const c = state.customers.find(item => item.id === customerId);
-  if (!c) return;
+  if (!c || !state.profile) return {ok:false,cancelled:true};
 
-  if (state.recordingStarting || state.recordingSaving) {
+  if (state.micTesting || state.recordingStarting || state.recordingSaving) {
     toast('Đang xử lý ghi âm. Vui lòng chờ.', 'info');
-    return;
+    return {ok:false,cancelled:true};
   }
   // If already recording for this customer, do nothing
   if (state.activeRecorder && state.activeRecorder.state === 'recording') {
     if (state.currentRecordingContactId === customerId) {
       toast('Đang ghi âm cho cuộc gọi này!', 'info');
-      return;
+      return {ok:true,started:false};
     }
     toast('Đang có một cuộc gọi khác đang ghi âm. Vui lòng bấm "Lưu ghi âm" trước.', 'info');
-    return;
+    return {ok:false,cancelled:true};
   }
 
   // Check browser support
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-    toast('Trình duyệt không hỗ trợ ghi âm trực tiếp qua Web MediaRecorder.', 'info');
-    return;
+    showMicrophoneStatus('Trình duyệt không hỗ trợ ghi âm trực tiếp. Hãy sử dụng Chrome hoặc Edge có microphone.');
+    return {ok:false};
   }
 
   const recordingVersion = ++state.recordingVersion;
   state.recordingStarting = true;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      }
-    });
+    const stream = await requestMicrophone();
 
     if (recordingVersion !== state.recordingVersion || !state.profile) {
       stream.getTracks().forEach(t => t.stop());
-      return;
+      return {ok:false,cancelled:true};
     }
     state.activeRecordingStream = stream;
     state.recordedChunks = [];
@@ -800,13 +875,18 @@ async function startVoiceRecording(customerId) {
       if ($('#recordingTimer')) $('#recordingTimer').textContent = `${m}:${s}`;
     }, 1000);
 
+    $('#microphoneStatus')?.classList.add('hidden');
     toast(`Đang ghi âm cuộc gọi: ${c.customer}`, 'info');
+    return {ok:true,started:true};
   } catch (err) {
     if (recordingVersion === state.recordingVersion) {
       cleanupRecordingUI();
       console.warn('Microphone permission or error:', err);
-      toast('Chưa cấp quyền Micro hoặc máy tính không có micro để ghi âm.', 'info');
+      showMicrophoneStatus(microphoneError(err));
+      toast('Không mở được microphone. Xem hướng dẫn bên trên.', 'error');
+      return {ok:false};
     }
+    return {ok:false,cancelled:true};
   } finally {
     if (recordingVersion === state.recordingVersion) state.recordingStarting = false;
   }
@@ -1233,6 +1313,7 @@ function setupListeners() {
 
   // Refresh
   $('#refreshBtn')?.addEventListener('click', () => refresh());
+  $('#testMicBtn')?.addEventListener('click', testMicrophone);
 
   // Search input
   $('#searchInput')?.addEventListener('input', e => {
