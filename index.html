@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="./assets/style.css">
   <script src="./assets/vendor/supabase-2.118.0.js" defer></script>
   <script src="./config.js" defer></script>
-  <script type="module" src="./assets/app.js?v=20261217-audio"></script>
+  <script type="module" src="./assets/app.js?v=20261221-mic"></script>
 </head>
 <body class="bg-slate-100 text-slate-800 min-h-screen flex flex-col antialiased">
 
@@ -157,6 +157,10 @@
             <span class="hidden sm:inline text-xs font-semibold">Thêm khách</span>
           </button>
 
+          <button id="testMicBtn" type="button" title="Kiểm tra quyền microphone (không ghi âm, không lưu file)" aria-label="Kiểm tra mic" class="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs border border-slate-700/60 transition disabled:opacity-50 flex items-center gap-1.5">
+            <i class="fa-solid fa-microphone"></i>
+            <span class="hidden sm:inline font-semibold">Kiểm tra mic</span>
+          </button>
           <!-- Refresh & Logout -->
           <button id="refreshBtn" title="Cập nhật dữ liệu tức thì" class="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs border border-slate-700/60 transition" aria-label="Cập nhật">
             <i class="fa-solid fa-rotate text-xs"></i>
@@ -167,6 +171,8 @@
           </button>
         </div>
       </div>
+
+      <div id="microphoneStatus" role="status" aria-live="polite" class="hidden"></div>
 
       <!-- Quick Search & Status Bar -->
       <div class="px-4 pb-3 pt-1 bg-slate-900 border-t border-slate-800/60 flex flex-col gap-2">
