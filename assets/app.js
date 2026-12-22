@@ -48,7 +48,10 @@ const state = {
   recordingStarting: false,
   recordingSaving: false,
   recordingVersion: 0,
-  activeAudioUrl: null,
+  latestRecordings: new Map(),
+  quickAudioRequest: 0,
+  quickAudioCustomerId: null,
+  quickAudioActivityId: null,
   activeRecorder: null,
   activeRecordingStream: null,
   recordingTimerInterval: null,
@@ -99,6 +102,8 @@ function copyToClipboard(text) {
 // ========================================================
 async function logout(message = 'Đã đăng xuất khỏi hệ thống.') {
   cleanupRecordingUI();
+  closeQuickAudio();
+  state.latestRecordings.clear();
   state.callLaunching = false;
   state.micTesting = false;
   if ($('#testMicBtn')) $('#testMicBtn').disabled = false;
@@ -181,10 +186,12 @@ async function refresh() {
   const gen = state.generation;
 
   try {
-    const [customers, profiles, history] = await Promise.all([
+    const [customers, profiles, history, audio] = await Promise.all([
       allRows('ts_customers'),
       admin() ? allRows('ts_profiles', 'id,full_name,role,active') : Promise.resolve([]),
       allRows('ts_activities', 'id,customer_id,created_at,event_type', q => q.eq('event_type', 'call'))
+        .then(rows => ({rows})).catch(error => ({error})),
+      allRows('ts_activities', 'id,customer_id,created_at,attachment_path', q => q.not('attachment_path','is',null))
         .then(rows => ({rows})).catch(error => ({error}))
     ]);
 
@@ -192,6 +199,12 @@ async function refresh() {
 
     state.customers = customers;
     state.profiles = profiles;
+    if (!audio.error) {
+      state.latestRecordings = indexLatestRecordings(audio.rows);
+      // Stop the active player if the underlying recording is no longer visible.
+      if (state.quickAudioActivityId && !audio.rows.some(a => a.id === state.quickAudioActivityId)) closeQuickAudio();
+    }
+    if (state.quickAudioCustomerId && !customers.some(c => c.id === state.quickAudioCustomerId)) closeQuickAudio();
     if (!history.error) {
       state.lastCalls = buildLastCalls(history.rows);
       state.callHistoryReady = true;
@@ -594,10 +607,14 @@ function renderContactCards() {
               rows="2"
             >${escape(c.call_note || '')}</textarea>
             
-            <div class="flex items-center justify-between text-[10px] text-slate-400 mt-1">
+            <div class="flex items-center justify-between flex-wrap gap-x-2 gap-y-1 text-[10px] text-slate-400 mt-1">
               <span>${c.updated_at ? `Cập nhật: ${formatTime(c.updated_at)}` : 'Chưa có cập nhật'}</span>
               
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                ${state.latestRecordings.has(c.id) ? `
+                <button type="button" data-play-latest-audio="${escape(c.id)}" title="Nghe file ghi âm gần nhất" class="text-emerald-700 hover:bg-emerald-100 font-bold flex items-center gap-1 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200 whitespace-nowrap">
+                  <i class="fa-solid fa-headphones text-[10px]"></i> Nghe ghi âm
+                </button>` : ''}
                 <button data-history-customer="${escape(c.id)}" class="text-blue-600 hover:underline font-semibold flex items-center gap-1">
                   <i class="fa-solid fa-clock-rotate-left text-[9px]"></i> Lịch sử
                 </button>
@@ -614,6 +631,105 @@ function renderContactCards() {
       </div>
     `;
   }).join('');
+}
+
+// ========================================================
+// QUICK AUDIO PLAYER — one persistent player, independent of card re-rendering.
+// ========================================================
+function indexLatestRecordings(rows) {
+  const index = new Map();
+  for (const a of rows || []) {
+    if (!a?.id || !a.customer_id || !a.attachment_path) continue;
+    const previous = index.get(a.customer_id);
+    if (!previous || new Date(a.created_at) > new Date(previous.created_at) ||
+        (a.created_at === previous.created_at && String(a.id) > String(previous.id))) {
+      index.set(a.customer_id, a);
+    }
+  }
+  return index;
+}
+async function latestRecording(cId) {
+  // Re-read through the signed-in user's existing RLS permissions at click time.
+  const {data,error} = await client.from('ts_activities')
+    .select('id,customer_id,created_at,attachment_path')
+    .eq('customer_id',cId).not('attachment_path','is',null)
+    .order('created_at',{ascending:false}).order('id',{ascending:false}).limit(1).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+function setQuickAudioStatus(message) {
+  if ($('#quickAudioStatus')) $('#quickAudioStatus').textContent = message;
+}
+function closeQuickAudio() {
+  state.quickAudioRequest++;
+  state.quickAudioCustomerId = null;
+  state.quickAudioActivityId = null;
+  const audio = $('#audioPlayer');
+  if (audio) {
+    audio.pause?.();
+    audio.removeAttribute?.('src');
+    audio.load?.();
+    audio.classList.add('hidden');
+  }
+  $('#quickAudioPanel')?.classList.add('hidden');
+  setQuickAudioStatus('');
+}
+async function refreshLatestRecording(cId) {
+  const generation = state.generation;
+  try {
+    const row = await latestRecording(cId);
+    if (generation !== state.generation || !state.profile) return;
+    if (row?.attachment_path) state.latestRecordings.set(cId,row);
+    else state.latestRecordings.delete(cId);
+    renderContactCards();
+  } catch { /* The next periodic refresh will retry. */ }
+}
+async function playLatestRecording(cId) {
+  const customer = state.customers.find(c => c.id === cId);
+  if (!state.profile || !customer) return;
+  if (state.recordingStarting || state.recordingSaving || state.callLaunching ||
+      state.micTesting || state.activeRecorder?.state === 'recording') {
+    toast('Hãy lưu hoặc hủy ghi âm trước khi nghe lại.', 'info');
+    return;
+  }
+  closeQuickAudio();
+  const request = state.quickAudioRequest;
+  const generation = state.generation;
+  const current = () => request === state.quickAudioRequest && generation === state.generation && !!state.profile;
+  state.quickAudioCustomerId = cId;
+  $('#quickAudioPanel')?.classList.remove('hidden');
+  if ($('#quickAudioCustomer')) $('#quickAudioCustomer').textContent = customer.contact
+    ? customer.contact + ' · ' + (customer.customer || '') : (customer.customer || 'Khách hàng');
+  setQuickAudioStatus('Đang tải ghi âm gần nhất…');
+  try {
+    const act = await latestRecording(cId);
+    if (!current()) return;
+    if (!act?.attachment_path) {
+      state.latestRecordings.delete(cId);
+      renderContactCards();
+      setQuickAudioStatus('Khách hàng chưa có file ghi âm.');
+      return;
+    }
+    state.latestRecordings.set(cId,act);
+    state.quickAudioActivityId = act.id;
+    const {data,error} = await client.storage.from('telesales-audio').createSignedUrl(act.attachment_path,3600);
+    if (!current()) return;
+    if (error || !data?.signedUrl) throw error || new Error('Không tạo được đường dẫn nghe ghi âm.');
+    const audio = $('#audioPlayer');
+    if (!audio) return;
+    const date = formatTime(act.created_at);
+    setQuickAudioStatus('Ghi âm gần nhất · ' + date);
+    audio.src = data.signedUrl;
+    audio.classList.remove('hidden');
+    try {
+      await audio.play();
+    } catch {
+      // Mobile browsers may require a second tap on the native Play control.
+      if (current()) setQuickAudioStatus('Ghi âm gần nhất · ' + date + ' · Bấm nút Play để nghe.');
+    }
+  } catch (err) {
+    if (current()) setQuickAudioStatus('Không mở được file ghi âm: ' + errorText(err));
+  }
 }
 
 // ========================================================
@@ -822,6 +938,7 @@ async function startVoiceRecording(customerId) {
     return {ok:false};
   }
 
+  closeQuickAudio();
   const recordingVersion = ++state.recordingVersion;
   state.recordingStarting = true;
   try {
@@ -953,6 +1070,7 @@ async function stopAndSaveVoiceRecording() {
         if (rpcErr) throw rpcErr;
 
         toast(`Đã lưu bản ghi âm cuộc gọi (${durationText}) thành công!`, 'success');
+        await refreshLatestRecording(customerId);
         await refresh();
       } catch (err) {
         toast('Lỗi lưu file ghi âm: ' + errorText(err), 'error');
@@ -1110,6 +1228,7 @@ async function openHistoryModal(cId) {
   const c = state.customers.find(item => item.id === cId);
   if (!c) return;
 
+  closeQuickAudio();
   state.historyCustomerId = cId;
   const request = ++state.historyRequest;
   state.historyActivities.clear();
@@ -1221,6 +1340,10 @@ async function deleteAudioAttachment(activityId, button) {
     if (error) throw storageError || error;
     if (data !== true) throw new Error('Chưa xác nhận được xóa ghi âm.');
     if (generation !== state.generation) return;
+    if (state.quickAudioActivityId === id) closeQuickAudio();
+    if (state.latestRecordings.get(customerId)?.id === id) state.latestRecordings.delete(customerId);
+    await refreshLatestRecording(customerId);
+    if (generation !== state.generation) return;
     if (state.historyCustomerId === customerId && $('#historyModal')?.open) {
       await openHistoryModal(customerId);
       if (state.historyCustomerId === customerId && $('#historyModal')?.open) {
@@ -1314,6 +1437,10 @@ function setupListeners() {
   // Refresh
   $('#refreshBtn')?.addEventListener('click', () => refresh());
   $('#testMicBtn')?.addEventListener('click', testMicrophone);
+  $('#closeQuickAudioBtn')?.addEventListener('click', closeQuickAudio);
+  $('#audioPlayer')?.addEventListener('error', () => {
+    if (state.quickAudioActivityId) setQuickAudioStatus('Không phát được ghi âm. Bấm Nghe ghi âm để thử lại.');
+  });
 
   // Search input
   $('#searchInput')?.addEventListener('input', e => {
@@ -1409,6 +1536,13 @@ function setupListeners() {
     const zaloBtn = e.target.closest('[data-quick-zalo]');
     if (zaloBtn) {
       handleZaloClick(zaloBtn.dataset.quickZalo);
+      return;
+    }
+
+    // Play the newest recording directly from the card.
+    const playBtn = e.target.closest('[data-play-latest-audio]');
+    if (playBtn) {
+      await playLatestRecording(playBtn.dataset.playLatestAudio);
       return;
     }
 
@@ -1595,6 +1729,7 @@ function setupListeners() {
       if (actErr) throw actErr;
 
       toast('Đã lưu file ghi âm thành công!', 'success');
+      await refreshLatestRecording(cId);
       await refresh();
       if ($('#historyModal')?.open && state.historyCustomerId === cId) {
         openHistoryModal(cId);
