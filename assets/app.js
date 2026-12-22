@@ -38,6 +38,9 @@ const state = {
   activeAssigneeFilter: '',
   generation: 0,
   refreshing: false,
+  noteDrafts: new Map(),
+  noteSaves: new Map(),
+  noteMutationVersion: 0,
   currentRecordingContactId: null,
   historyCustomerId: null,
   historyRequest: 0,
@@ -104,6 +107,9 @@ async function logout(message = 'Đã đăng xuất khỏi hệ thống.') {
   cleanupRecordingUI();
   closeQuickAudio();
   state.latestRecordings.clear();
+  state.noteDrafts.clear();
+  state.noteSaves.clear();
+  state.noteMutationVersion++;
   state.callLaunching = false;
   state.micTesting = false;
   if ($('#testMicBtn')) $('#testMicBtn').disabled = false;
@@ -181,9 +187,11 @@ async function bootstrap(session) {
 }
 
 async function refresh() {
-  if (!state.profile || state.refreshing) return;
+  // Do not interrupt a note editor or replace optimistic note data while saving.
+  if (!state.profile || state.refreshing || focusedContactNote() || state.noteSaves.size) return;
   state.refreshing = true;
   const gen = state.generation;
+  const noteVersion = state.noteMutationVersion;
 
   try {
     const [customers, profiles, history, audio] = await Promise.all([
@@ -195,7 +203,9 @@ async function refresh() {
         .then(rows => ({rows})).catch(error => ({error}))
     ]);
 
-    if (gen !== state.generation) return;
+    // An editor/save may have started while the network requests were in flight.
+    if (gen !== state.generation || focusedContactNote() || state.noteSaves.size ||
+        noteVersion !== state.noteMutationVersion) return;
 
     state.customers = customers;
     state.profiles = profiles;
@@ -422,6 +432,9 @@ function sortedCustomers() {
 }
 
 function renderContactCards() {
+  // Replacing the DOM would drop the caret and can discard uncommitted text.
+  // All background and explicit renders share this guard.
+  if (focusedContactNote()) return;
   const container = $('#contactsContainer');
   const emptyEl = $('#emptyState');
   const countLabel = $('#renderedCountLabel');
@@ -605,7 +618,8 @@ function renderContactCards() {
               data-note-blur="${escape(c.id)}"
               class="w-full text-xs p-2 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 transition resize-none custom-scrollbar"
               rows="2"
-            >${escape(c.call_note || '')}</textarea>
+            >${escape(state.noteDrafts.get(c.id)?.value ?? c.call_note ?? '')}</textarea>
+            <span data-note-save-status="${escape(c.id)}" class="text-[10px] font-medium text-amber-700 ${noteSaveStatus(c.id) ? '' : 'hidden'}" role="status">${escape(noteSaveStatus(c.id))}</span>
             
             <div class="flex items-center justify-between flex-wrap gap-x-2 gap-y-1 text-[10px] text-slate-400 mt-1">
               <span>${c.updated_at ? `Cập nhật: ${formatTime(c.updated_at)}` : 'Chưa có cập nhật'}</span>
@@ -733,9 +747,76 @@ async function playLatestRecording(cId) {
 }
 
 // ========================================================
+// CARD NOTES — protect editing, retain drafts until the write succeeds.
+// ========================================================
+function focusedContactNote() {
+  const element = document.activeElement;
+  return element?.matches?.('textarea[data-note-blur]') ? element : null;
+}
+
+function noteSaveStatus(cId) {
+  if (state.noteSaves.has(cId)) return 'Đang lưu ghi chú…';
+  const draft = state.noteDrafts.get(cId);
+  return draft?.failed ? 'Chưa lưu được. Bấm vào ghi chú rồi rời ô để thử lại.' :
+    draft ? 'Chưa lưu ghi chú' : '';
+}
+
+function updateNoteSaveStatus(cId) {
+  const label = $$('[data-note-save-status]').find(el => el.dataset.noteSaveStatus === cId);
+  if (!label) return;
+  const message = noteSaveStatus(cId);
+  label.textContent = message;
+  label.classList.toggle('hidden', !message);
+}
+
+function rememberNoteDraft(txt) {
+  const cId = txt.dataset.noteBlur;
+  if (!state.profile || !cId || !state.customers.some(c => c.id === cId)) return;
+  state.noteDrafts.set(cId, {value: txt.value, failed: false});
+  updateNoteSaveStatus(cId);
+}
+
+async function saveContactNoteDraft(cId) {
+  const existing = state.noteSaves.get(cId);
+  if (existing) {
+    // A second blur while saving queues the latest text, never a concurrent write.
+    existing.resave = true;
+    return;
+  }
+  const draft = state.noteDrafts.get(cId);
+  if (!draft || !state.profile || !state.customers.some(c => c.id === cId)) return;
+  const job = {resave: false};
+  const generation = state.generation;
+  state.noteSaves.set(cId, job);
+  state.noteMutationVersion++;
+  updateNoteSaveStatus(cId);
+  try {
+    await persistContactUpdate(cId, undefined, draft.value.trim(), false, true);
+    if (generation === state.generation && state.noteDrafts.get(cId) === draft) {
+      draft.failed = false;
+      state.noteDrafts.delete(cId);
+    }
+  } catch {
+    // Keep the exact draft, including later edits, so a failed request never
+    // overwrites the textarea with the previous server value.
+    if (generation === state.generation && state.noteDrafts.get(cId) === draft) draft.failed = true;
+  } finally {
+    if (generation === state.generation && state.noteSaves.get(cId) === job) {
+      state.noteSaves.delete(cId);
+      state.noteMutationVersion++;
+      updateNoteSaveStatus(cId);
+      if (job.resave && state.noteDrafts.has(cId) && focusedContactNote()?.dataset.noteBlur !== cId) {
+        // Only an actual further blur requests another attempt.
+        void saveContactNoteDraft(cId);
+      }
+    }
+  }
+}
+
+// ========================================================
 // PERSIST UPDATE TO SUPABASE
 // ========================================================
-async function persistContactUpdate(cId, status, callNote, forceCall = false) {
+async function persistContactUpdate(cId, status, callNote, forceCall = false, quietNote = false) {
   const c = state.customers.find(item => item.id === cId);
   if (!c) return;
 
@@ -755,24 +836,26 @@ async function persistContactUpdate(cId, status, callNote, forceCall = false) {
   c.status = newStatus;
   c.call_note = newNote;
   c.updated_at = new Date().toISOString();
+  const optimisticUpdatedAt = c.updated_at;
   if (!c.assigned_to && state.profile?.id) {
     c.assigned_to = state.profile.id;
   }
 
   updateStatusCounts();
-  renderContactCards();
+  // A focusout handler must not remove the button the user is about to click.
+  if (!quietNote) renderContactCards();
 
   try {
     // 1. Log activity in ts_activities
     const eventType = (forceCall || statusChanged) ? 'call' : 'note';
-    const noteText = newNote || (statusChanged ? `Chuyển trạng thái sang: ${newStatus}` : (forceCall ? 'Thực hiện cuộc gọi' : '(Không có ghi chú)'));
+    const noteText = quietNote ? newNote : (newNote || (statusChanged ? `Chuyển trạng thái sang: ${newStatus}` : (forceCall ? 'Thực hiện cuộc gọi' : '(Không có ghi chú)')));
     const activityId = crypto.randomUUID();
     const activityGeneration = state.generation;
     const { error } = await client.rpc('ts_log_activity', {
       p_id: activityId,
       p_customer_id: cId,
       p_event_type: eventType,
-      p_result: newStatus,
+      p_result: quietNote ? null : newStatus,
       p_note: noteText
     });
     if (error) throw error;
@@ -794,16 +877,25 @@ async function persistContactUpdate(cId, status, callNote, forceCall = false) {
     toast('Đã lưu kết quả lên hệ thống', 'success');
   } catch (err) {
     // Revert optimistic update
-    c.status = oldStatus;
-    c.call_note = oldNote;
-    c.updated_at = oldUpdatedAt;
-    c.assigned_to = oldAssignedTo;
+    if (quietNote) {
+      if (c.call_note === newNote) c.call_note = oldNote;
+      // The draft stays in the textarea; don't undo a concurrent status change.
+      if (c.status === newStatus && c.updated_at === optimisticUpdatedAt) {
+        c.updated_at = oldUpdatedAt;
+        c.assigned_to = oldAssignedTo;
+      }
+    } else {
+      c.status = oldStatus;
+      c.call_note = oldNote;
+      c.updated_at = oldUpdatedAt;
+      c.assigned_to = oldAssignedTo;
+    }
     updateStatusCounts();
-    renderContactCards();
+    if (!quietNote) renderContactCards();
 
-    toast('Lỗi lưu cuộc gọi: ' + errorText(err), 'error');
+    toast((quietNote ? 'Lỗi lưu ghi chú: ' : 'Lỗi lưu cuộc gọi: ') + errorText(err), 'error');
     console.error('Lỗi persistContactUpdate:', err);
-    await refresh();
+    if (!quietNote) await refresh();
     throw err;
   }
 }
@@ -1601,11 +1693,25 @@ function setupListeners() {
     }
   });
 
-  // Card note blur
+  // Preserve input immediately (including Vietnamese IME input), then save on
+  // leaving the field without replacing its DOM or interrupting the next click.
+  $('#contactsContainer')?.addEventListener('input', e => {
+    const txt = e.target.closest('[data-note-blur]');
+    if (txt) rememberNoteDraft(txt);
+  });
   $('#contactsContainer')?.addEventListener('focusout', e => {
     const txt = e.target.closest('[data-note-blur]');
-    if (txt) {
-      persistContactUpdate(txt.dataset.noteBlur, undefined, txt.value.trim());
+    if (!txt) return;
+    const draft = state.noteDrafts.get(txt.dataset.noteBlur);
+    if (!draft && txt.value !== txt.defaultValue) rememberNoteDraft(txt);
+    else if (draft && txt.value !== draft.value) rememberNoteDraft(txt);
+    void saveContactNoteDraft(txt.dataset.noteBlur);
+  });
+  // Keep drafts in this signed-in page only; warn before an unsaved note is lost.
+  window.addEventListener?.('beforeunload', e => {
+    if (state.noteDrafts.size || state.noteSaves.size) {
+      e.preventDefault();
+      e.returnValue = '';
     }
   });
 
